@@ -6,7 +6,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -31,20 +34,27 @@ public final class CatalogoHandler {
         if ("POST".equals(metodo)) {
             return agregarProducto(evento);
         }
+        if ("PUT".equals(metodo)) {
+            return actualizarProducto(evento);
+        }
         if (!"GET".equals(metodo)) {
             return respuesta(405, """
                 {"error":"Método no permitido"}
                 """.strip());
         }
 
-        // API Gateway coloca {id} en pathParameters; la consola conserva
-        // eventos simples y puede enviar el ID en queryStringParameters.
-        String id = leerId(evento, "pathParameters");
+        String id = leerIdSolicitud(evento);
         if (id == null) {
-            id = leerId(evento, "queryStringParameters");
+            try {
+                return respuesta(200, "[" + String.join(",", cargarProductos().values()) + "]");
+            } catch (IOException e) {
+                return respuesta(500, """
+                    {"error":"No se pudieron leer los productos guardados"}
+                    """.strip());
+            }
         }
 
-        if (id == null || !id.matches("[0-9]{1,10}")) {
+        if (!id.matches("[0-9]{1,10}")) {
             return respuesta(400, """
                 {"error":"El ID debe contener de 1 a 10 dígitos"}
                 """.strip());
@@ -61,6 +71,44 @@ public final class CatalogoHandler {
         } catch (IOException e) {
             return respuesta(500, """
                 {"error":"No se pudieron leer los productos guardados"}
+                """.strip());
+        }
+    }
+
+    private static Map<String, Object> actualizarProducto(Map<String, Object> evento) {
+        String id = leerIdSolicitud(evento);
+        if (id == null || !id.matches("[0-9]{1,10}")) {
+            return respuesta(400, """
+                {"error":"El ID debe contener de 1 a 10 dígitos"}
+                """.strip());
+        }
+
+        String cuerpo = leerCuerpo(evento);
+        if (cuerpo == null) {
+            return respuesta(400, """
+                {"error":"El cuerpo debe incluir nombre y precio"}
+                """.strip());
+        }
+        String nombre = leerCampoString(cuerpo, "nombre");
+        String precio = leerCampoNumero(cuerpo, "precio");
+        if (nombre == null || nombre.isBlank() || contieneControl(nombre)
+            || precio == null || !esPrecioValido(precio)) {
+            return respuesta(400, """
+                {"error":"Se requiere un nombre válido y un precio mayor que cero"}
+                """.strip());
+        }
+
+        try {
+            if (buscarProducto(id) == null) {
+                return respuesta(404, """
+                    {"error":"Producto no encontrado"}
+                    """.strip());
+            }
+            actualizarProductoGuardado(id, nombre, precio);
+            return respuesta(200, crearJsonProducto(id, nombre, precio));
+        } catch (IOException e) {
+            return respuesta(500, """
+                {"error":"No se pudo actualizar el producto"}
                 """.strip());
         }
     }
@@ -94,18 +142,7 @@ public final class CatalogoHandler {
                     """.strip());
             }
 
-            String registro = id + "\t" + precio + "\t" + nombre + System.lineSeparator();
-            Path directorio = ARCHIVO_PRODUCTOS.getParent();
-            if (directorio != null) {
-                Files.createDirectories(directorio);
-            }
-            Files.writeString(
-                ARCHIVO_PRODUCTOS,
-                registro,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.APPEND
-            );
+            guardarProducto(id, nombre, precio);
             return respuesta(201, crearJsonProducto(id, nombre, precio));
         } catch (IOException e) {
             return respuesta(500, """
@@ -114,13 +151,75 @@ public final class CatalogoHandler {
         }
     }
 
-    private static String buscarProducto(String id) throws IOException {
-        String producto = PRODUCTOS.get(id);
-        if (producto != null) {
-            return producto;
+    private static void actualizarProductoGuardado(String id, String nombre, String precio)
+        throws IOException {
+        List<String> lineas = Files.exists(ARCHIVO_PRODUCTOS)
+            ? new ArrayList<>(Files.readAllLines(ARCHIVO_PRODUCTOS, StandardCharsets.UTF_8))
+            : new ArrayList<>();
+        String registro = id + "\t" + precio + "\t" + nombre;
+        boolean encontrado = false;
+
+        for (int i = 0; i < lineas.size(); i++) {
+            String[] campos = lineas.get(i).split("\t", -1);
+            if (campos.length != 3) {
+                throw new IOException("Registro de producto inválido");
+            }
+            if (id.equals(campos[0])) {
+                if (encontrado) {
+                    lineas.remove(i--);
+                } else {
+                    lineas.set(i, registro);
+                    encontrado = true;
+                }
+            }
         }
+
+        if (!encontrado) {
+            lineas.add(registro);
+        }
+        Path directorio = ARCHIVO_PRODUCTOS.getParent();
+        if (directorio != null) {
+            Files.createDirectories(directorio);
+        }
+        String contenido = lineas.isEmpty()
+            ? ""
+            : String.join(System.lineSeparator(), lineas) + System.lineSeparator();
+        Files.writeString(
+            ARCHIVO_PRODUCTOS,
+            contenido,
+            StandardCharsets.UTF_8,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE
+        );
+    }
+
+    private static void guardarProducto(String id, String nombre, String precio) throws IOException {
+        String registro = id + "\t" + precio + "\t" + nombre + System.lineSeparator();
+        Path directorio = ARCHIVO_PRODUCTOS.getParent();
+        if (directorio != null) {
+            Files.createDirectories(directorio);
+        }
+        Files.writeString(
+            ARCHIVO_PRODUCTOS,
+            registro,
+            StandardCharsets.UTF_8,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.APPEND
+        );
+    }
+
+    private static String buscarProducto(String id) throws IOException {
+        return cargarProductos().get(id);
+    }
+
+    private static Map<String, String> cargarProductos() throws IOException {
+        Map<String, String> productos = new LinkedHashMap<>();
+        PRODUCTOS.entrySet().stream()
+            .sorted(Map.Entry.comparingByKey())
+            .forEach(entry -> productos.put(entry.getKey(), entry.getValue()));
         if (!Files.exists(ARCHIVO_PRODUCTOS)) {
-            return null;
+            return productos;
         }
 
         for (String linea : Files.readAllLines(ARCHIVO_PRODUCTOS, StandardCharsets.UTF_8)) {
@@ -128,11 +227,9 @@ public final class CatalogoHandler {
             if (campos.length != 3) {
                 throw new IOException("Registro de producto inválido");
             }
-            if (id.equals(campos[0])) {
-                return crearJsonProducto(campos[0], campos[2], campos[1]);
-            }
+            productos.put(campos[0], crearJsonProducto(campos[0], campos[2], campos[1]));
         }
-        return null;
+        return productos;
     }
 
     private static String leerMetodo(Map<String, Object> evento) {
@@ -267,7 +364,12 @@ public final class CatalogoHandler {
         }
 
         Object valor = parametros.get("id");
-        return valor instanceof String id && !id.isEmpty() ? id : null;
+        return valor instanceof String id ? id : null;
+    }
+
+    private static String leerIdSolicitud(Map<String, Object> evento) {
+        String id = leerId(evento, "pathParameters");
+        return id != null ? id : leerId(evento, "queryStringParameters");
     }
 
     private static Map<String, Object> respuesta(int estado, String cuerpo) {
