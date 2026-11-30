@@ -9,6 +9,9 @@ public final class CatalogoHandler {
             """.strip(),
         "2", """
             {"id":2,"nombre":"Mouse","precio":15}
+            """.strip(),
+        "3", """
+            {"id":3,"nombre":"Audífonos","precio":35}
             """.strip()
     );
 
