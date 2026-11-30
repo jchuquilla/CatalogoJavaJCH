@@ -1,0 +1,16 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /productos",
+  "rawPath": "/productos",
+  "requestContext": {
+    "http": {
+      "method": "POST",
+      "path": "/productos"
+    }
+  },
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": "{\"id\":4,\"nombre\":\"Monitor\",\"precio\":120}",
+  "isBase64Encoded": false
+}

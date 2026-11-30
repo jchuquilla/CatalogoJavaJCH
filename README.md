@@ -1,6 +1,6 @@
 # Catálogo de productos en Java 21
 
-En el Día 1 vas a descargar, compilar y ejecutar el catálogo en tu computadora. La demo consulta dos productos de ejemplo en memoria. Mañana usarás la misma función en AWS Lambda.
+En el Día 1 vas a descargar, compilar y ejecutar el catálogo en tu computadora. La demo consulta productos de ejemplo y la misma función puede desplegarse en AWS Lambda.
 
 ## 1. Descarga y extrae el ZIP
 
@@ -78,8 +78,17 @@ GET /productos/abc → HTTP 400
 
 1. Crea una función Lambda con runtime **Java 21**, tipo de paquete **ZIP** y un rol de ejecución básico autorizado para escribir registros en CloudWatch.
 2. En la función, abre **Código → Cargar desde → Archivo .zip o .jar** y selecciona `catalogo-lambda.jar`. En la configuración del runtime, establece el handler `academy.aws.CatalogoHandler::handleRequest`.
-3. Desde **Probar** en Lambda, copia el contenido de los archivos de la carpeta `eventos` y ejecuta los tres casos. Comprueba `statusCode` y `body` en el resultado. Esta prueba funciona antes de crear API Gateway.
-4. Cuando se habilite la práctica de API Gateway, crea una **HTTP API** con una integración Lambda proxy de formato **2.0**. Asocia la ruta `GET /productos/{id}` a la función y prueba la URL del stage añadiendo `/productos/1`, `/productos/99` y `/productos/abc`.
+3. Desde **Probar** en Lambda, copia el contenido de los archivos de la carpeta `eventos` y ejecuta los casos GET y POST. Comprueba `statusCode` y `body` en el resultado. Esta prueba funciona antes de crear API Gateway.
+4. Cuando se habilite la práctica de API Gateway, crea una **HTTP API** con una integración Lambda proxy de formato **2.0**. Asocia `GET /productos/{id}` y `POST /productos` a la función.
+5. Para agregar un producto, envía un POST a `/productos` con `Content-Type: application/json` y un cuerpo como:
+
+   ```json
+   {"id":4,"nombre":"Monitor","precio":120}
+   ```
+
+   La respuesta será `201` con el producto creado. El ID puede enviarse como número o como texto. Un ID existente devuelve `409`; los datos inválidos devuelven `400`. Después, consulta el producto con `GET /productos/4`.
+
+Los productos nuevos se agregan en `productos.txt` en la carpeta actual al ejecutar localmente. En Lambda se usa `/tmp/productos.txt`, que es escribible pero temporal y propio de cada entorno de ejecución; AWS puede eliminarlo al reemplazar ese entorno. Configura la variable `CATALOGO_PRODUCTOS_FILE` para elegir otra ruta. Este archivo sirve para la práctica, no como almacenamiento durable para una aplicación real.
 
 El ZIP del material contiene el proyecto y el JAR compilado. Para Lambda se carga el JAR que está dentro del ZIP.
 
