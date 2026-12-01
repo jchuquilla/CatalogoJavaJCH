@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.regex.Pattern; 
 
 public final class CatalogoHandler {
     private static final Map<String, String> PRODUCTOS = Map.of(
@@ -30,6 +30,13 @@ public final class CatalogoHandler {
     private static final Path ARCHIVO_PRODUCTOS = obtenerArchivoProductos();
 
     public Map<String, Object> handleRequest(Map<String, Object> evento) {
+
+        if (SecretosCatalogo.esConsultaDeEstado(evento)) {
+            return SecretosCatalogo.verificarAcceso()
+                ? respuesta(200, "{\"integracion\":\"lista\"}")
+                : respuesta(503, "{\"integracion\":\"no_disponible\"}");
+        }
+
         String metodo = leerMetodo(evento);
         if ("POST".equals(metodo)) {
             return agregarProducto(evento);
