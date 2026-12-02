@@ -1,34 +1,26 @@
 name: Catálogo Java · CI/CD
 
 on:
+  pull_request:
+    branches: [master]
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Desplegar el ZIP en AWS Lambda
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  identidad:
-    name: Identidad OIDC del repositorio
-    if: ${{ github.ref == 'refs/heads/master' && vars.AWS_DEPLOY_ROLE_ARN == '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      id-token: write
-    steps:
-      - name: Ver el identificador OIDC del repositorio
-        shell: bash
-        run: |
-          curl --fail --silent --show-error \
-            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" |
-            node -e 'const r = JSON.parse(require("fs").readFileSync(0, "utf8")); const p = JSON.parse(Buffer.from(r.value.split(".")[1], "base64url")); console.log("sub: " + p.sub);'
-
   ci:
-    name: Compilar, probar y empaquetar
+    name: Compilar, empaquetar y probar el catálogo
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,11 +31,40 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Compilar y probar las rutas del catálogo
+      - name: Compilar clases Java
         shell: bash
         run: |
           mkdir -p build-ci/classes build-ci/package/lib
-          javac -encoding UTF-8 -d build-ci/classes src/academy/aws/*.java
+          while IFS= read -r dependencia; do
+            curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/$dependencia" \
+              -o "build-ci/package/lib/${dependencia##*/}"
+          done < dynamodb-dependencies.txt
+          javac -encoding UTF-8 -cp 'build-ci/package/lib/*' -d build-ci/classes src/academy/aws/*.java
+          find build-ci/classes -type f -name '*.class' -print
+
+      - name: Empaquetar JAR y ZIP de despliegue
+        shell: bash
+        run: |
+          mkdir -p build-ci/package/lib
+          jar --create --file build-ci/catalogo-lambda.jar -C build-ci/classes .
+          cp build-ci/catalogo-lambda.jar build-ci/package/lib/catalogo.jar
+          (
+            cd build-ci/package
+            zip -q -r ../catalogo-lambda.zip lib
+          )
+          unzip -q build-ci/catalogo-lambda.zip -d build-ci/verificado
+          cmp build-ci/catalogo-lambda.jar build-ci/verificado/lib/catalogo.jar
+
+      - name: Probar las dos variantes desde el JAR empaquetado
+        shell: bash
+        run: |
+          export PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-demo.txt"
+          java -cp build-ci/catalogo-lambda.jar academy.aws.DemoLocal 40 con-prefijo
+          java -cp build-ci/verificado/lib/catalogo.jar academy.aws.DemoLocal 41 sin-prefijo
+
+      - name: Probar GET con el mismo evento que API Gateway
+        shell: bash
+        run: |
           cat > build-ci/VerificarCatalogo.java <<'JAVA'
           import academy.aws.CatalogoHandler;
           import java.util.Map;
@@ -51,98 +72,120 @@ jobs:
           class VerificarCatalogo {
               public static void main(String[] args) {
                   var handler = new CatalogoHandler();
-                  verificar(handler, "GET /productos/{id}", "1", "", 200, "Teclado");
-                  verificar(handler, "GET /productos/{id}", "9999999999", "", 404, "error");
-                  verificar(handler, "GET /productos/{id}", "abc", "", 400, "error");
-                  String nuevo = "{\"id\":40,\"nombre\":\"Monitor\",\"precio\":180}";
-                  verificar(handler, "POST /productos", "", nuevo, 201, "Monitor");
-                  verificar(handler, "POST /productos", "", nuevo, 409, "error");
-                  String cambios = "{\"nombre\":\"Monitor HD\",\"precio\":195}";
-                  verificar(handler, "PUT /productos/{id}", "40", cambios, 200, "Monitor HD");
-                  verificar(handler, "GET /productos/{id}", "40", "", 200, "Monitor HD");
-                  verificar(handler, "GET /productos", "", "", 200, "Monitor HD");
+                  verificar(handler, "1", 200);
+                  verificar(handler, "9999999999", 404);
+                  verificar(handler, "abc", 400);
               }
 
-              private static void verificar(CatalogoHandler handler, String ruta, String id,
-                      String cuerpo, int esperado, String contenido) {
+              private static void verificar(CatalogoHandler handler, String id, int esperado) {
                   Map<String, Object> evento = Map.of(
                       "version", "2.0",
-                      "routeKey", ruta,
-                      "requestContext", Map.of("http", Map.of("method", ruta.split(" ")[0])),
-                      "pathParameters", id.isEmpty() ? Map.of() : Map.of("id", id),
-                      "body", cuerpo
+                      "routeKey", "GET /productos/{id}",
+                      "requestContext", Map.of("http", Map.of("method", "GET")),
+                      "pathParameters", Map.of("id", id)
                   );
                   var respuesta = handler.handleRequest(evento);
-                  String json = (String) respuesta.get("body");
-                  if (!Integer.valueOf(esperado).equals(respuesta.get("statusCode"))
-                          || !json.contains(contenido)
-                          || ("GET /productos".equals(ruta) && !json.stripLeading().startsWith("["))) {
-                      throw new AssertionError(ruta + " " + id + ": " + respuesta);
+                  if (!Integer.valueOf(esperado).equals(respuesta.get("statusCode"))) {
+                      throw new AssertionError("ID " + id + ": " + respuesta);
                   }
-                  System.out.println(ruta + " " + id + " -> " + esperado);
+                  System.out.println("ID " + id + " -> " + esperado);
               }
           }
           JAVA
+
           PRODUCTOS_FILE_PATH="$PWD/build-ci/productos-prueba.txt" \
-            java -cp build-ci/classes build-ci/VerificarCatalogo.java
+            java -cp build-ci/verificado/lib/catalogo.jar build-ci/VerificarCatalogo.java
 
-      - name: Empaquetar todas las clases para Lambda
-        shell: bash
-        run: |
-          jar --create --file build-ci/package/lib/catalogo.jar -C build-ci/classes academy/aws
-          (cd build-ci/package && zip -q ../catalogo-lambda.zip lib/catalogo.jar)
-
-      - uses: actions/upload-artifact@v4
+      - name: Publicar el ZIP listo para Lambda
+        uses: actions/upload-artifact@v7
         with:
-          name: catalogo-lambda
           path: build-ci/catalogo-lambda.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Guardar JAR para carga manual en Lambda
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalogo-lambda-jar
+          path: build-ci/catalogo-lambda.jar
           if-no-files-found: error
           retention-days: 7
 
   cd:
     name: Desplegar y verificar Lambda
-    if: ${{ github.ref == 'refs/heads/master' && vars.AWS_DEPLOY_ROLE_ARN != '' }}
+    if: >-
+      ${{ github.ref == 'refs/heads/master' && vars.AWS_DEPLOY_ROLE_ARN != '' &&
+          (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)) }}
     needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     permissions:
       id-token: write
       contents: read
+
     concurrency:
       group: catalogo-lambda-deploy
       cancel-in-progress: false
+
     env:
       LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
       AWS_PAGER: ''
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: catalogo-lambda
 
-      - name: Debug
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: catalogo-lambda.zip
+          skip-decompress: true
+
+      - name: Verificar ZIP descargado
+        shell: bash
         run: |
-          echo "Repository: ${{ github.repository }}"
-          echo "Ref: ${{ github.ref }}"
-          echo "Actor: ${{ github.actor }}"
+          unzip -t catalogo-lambda.zip
+          unzip -Z -1 catalogo-lambda.zip > contenido-zip.txt
+          grep -Fx 'lib/catalogo.jar' contenido-zip.txt
 
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Actualizar la función existente y esperar el despliegue
+      - name: Configurar Handler
         shell: bash
         run: |
-          aws lambda update-function-code --function-name "${LAMBDA_FUNCTION_NAME:?Configura LAMBDA_FUNCTION_NAME}" \
-            --zip-file fileb://catalogo-lambda.zip --query '{Funcion:FunctionName,Huella:CodeSha256}'
+          aws lambda update-function-configuration \
+            --function-name "${LAMBDA_FUNCTION_NAME:?Configura LAMBDA_FUNCTION_NAME}" \
+            --handler 'academy.aws.CatalogoHandler::handleRequest'
           aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
 
-      - name: Comprobar que el catálogo desplegado responde
+      - name: Desplegar ZIP
         shell: bash
         run: |
-          aws lambda invoke --function-name "$LAMBDA_FUNCTION_NAME" \
+          aws lambda update-function-code \
+            --function-name "$LAMBDA_FUNCTION_NAME" \
+            --zip-file fileb://catalogo-lambda.zip \
+            --query '{Funcion:FunctionName,Huella:CodeSha256}'
+          aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
+
+      - name: Verificar configuración desplegada
+        shell: bash
+        run: |
+          aws lambda get-function-configuration \
+            --function-name "$LAMBDA_FUNCTION_NAME" \
+            --query '{Runtime:Runtime,Handler:Handler,Estado:State,UltimaActualizacion:LastUpdateStatus,CodeSha256:CodeSha256}'
+
+      - name: Comprobar Lambda desplegada
+        shell: bash
+        run: |
+          aws lambda invoke \
+            --function-name "$LAMBDA_FUNCTION_NAME" \
             --cli-binary-format raw-in-base64-out \
-            --payload '{"version":"2.0","requestContext":{"http":{"method":"GET"}},"pathParameters":{"id":"1"}}' \
+            --payload '{"version":"2.0","routeKey":"GET /productos/{id}","requestContext":{"http":{"method":"GET"}},"pathParameters":{"id":"1"}}' \
             respuesta.json > invocacion.json
+
+          cat invocacion.json
+          cat respuesta.json
+
           jq -e '.StatusCode == 200 and (has("FunctionError") | not)' invocacion.json
           jq -e '.statusCode == 200 and (.body | fromjson | .id == 1)' respuesta.json

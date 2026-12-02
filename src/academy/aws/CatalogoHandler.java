@@ -5,17 +5,22 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
+import java.nio.file.StandardCopyOption;
 import java.util.Base64;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
-import java.util.regex.Pattern; 
+import java.util.regex.Pattern;
 
 public final class CatalogoHandler {
+    static final String TABLA_DYNAMODB = System.getenv("DYNAMODB_TABLE_NAME");
+    private static final String TEXTO_JSON = "\"(?:\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4})|[^\"\\\\\\x00-\\x1f])*\"";
+    private static final String NUMERO_JSON = "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
+    private static final Pattern CAMPO_JSON = Pattern.compile(
+        "\\s*(?<clave>" + TEXTO_JSON + ")\\s*:\\s*"
+            + "(?<valor>" + TEXTO_JSON + "|" + NUMERO_JSON + "|true|false|null)\\s*"
+    );
     private static final Map<String, String> PRODUCTOS = Map.of(
         "1", """
             {"id":1,"nombre":"Teclado","precio":25}
@@ -27,337 +32,282 @@ public final class CatalogoHandler {
             {"id":3,"nombre":"Audífonos","precio":35}
             """.strip()
     );
-    private static final Path ARCHIVO_PRODUCTOS = obtenerArchivoProductos();
 
     public Map<String, Object> handleRequest(Map<String, Object> evento) {
+        /*if (SecretosCatalogo.esConsultaDeEstado(evento)) {
+    return SecretosCatalogo.verificarAcceso()
+        ? respuesta(200, "{\"integracion\":\"lista\"}")
+        : respuesta(503, "{\"integracion\":\"no_disponible\"}");
+}*/
+        if (evento != null && evento.get("requestContext") instanceof Map<?, ?> contexto
+                && contexto.containsKey("elb")) {
+            return procesarEventoAlb(evento);
+        }
+        return procesarEvento(evento);
+    }
 
-        if (SecretosCatalogo.esConsultaDeEstado(evento)) {
-            return SecretosCatalogo.verificarAcceso()
-                ? respuesta(200, "{\"integracion\":\"lista\"}")
-                : respuesta(503, "{\"integracion\":\"no_disponible\"}");
+    private static Map<String, Object> procesarEventoAlb(Map<String, Object> evento) {
+        var solicitud = new LinkedHashMap<>(evento);
+        if (evento.get("path") instanceof String ruta && ruta.startsWith("/productos/")) {
+            solicitud.put("routeKey", evento.get("httpMethod") + " /productos/{id}");
+            solicitud.put("pathParameters", Map.of("id", ruta.substring("/productos/".length())));
         }
-
-        String metodo = leerMetodo(evento);
-        if ("POST".equals(metodo)) {
-            return agregarProducto(evento);
-        }
-        if ("PUT".equals(metodo)) {
-            return actualizarProducto(evento);
-        }
-        if (!"GET".equals(metodo)) {
-            return respuesta(405, """
-                {"error":"Método no permitido"}
-                """.strip());
-        }
-
-        String id = leerIdSolicitud(evento);
-        if (id == null) {
-            try {
-                return respuesta(200, "[" + String.join(",", cargarProductos().values()) + "]");
-            } catch (IOException e) {
-                return respuesta(500, """
-                    {"error":"No se pudieron leer los productos guardados"}
-                    """.strip());
-            }
-        }
-
-        if (!id.matches("[0-9]{1,10}")) {
-            return respuesta(400, """
-                {"error":"El ID debe contener de 1 a 10 dígitos"}
-                """.strip());
-        }
-
+        Map<String, Object> resultado;
         try {
-            String producto = buscarProducto(id);
-            if (producto == null) {
-                return respuesta(404, """
-                    {"error":"Producto no encontrado"}
-                    """.strip());
+            if (Boolean.TRUE.equals(evento.get("isBase64Encoded")) && evento.get("body") instanceof String cuerpo) {
+                solicitud.put("body", new String(Base64.getDecoder().decode(cuerpo), StandardCharsets.UTF_8));
             }
-            return respuesta(200, producto);
-        } catch (IOException e) {
-            return respuesta(500, """
-                {"error":"No se pudieron leer los productos guardados"}
-                """.strip());
+            resultado = procesarEvento(solicitud);
+        } catch (IllegalArgumentException excepcion) {
+            resultado = respuesta(400, errorJson("El cuerpo Base64 no es válido"));
+        }
+        var respuestaAlb = new LinkedHashMap<>(resultado);
+        respuestaAlb.put("isBase64Encoded", false);
+        return respuestaAlb;
+    }
+
+    // Las operaciones sobre el TXT comparten un bloqueo dentro de esta JVM.
+    private static synchronized Map<String, Object> procesarEvento(Map<String, Object> evento) {
+        try {
+            return switch (obtenerMetodo(evento)) {
+                case "GET" -> consultar(evento);
+                case "POST" -> crear(evento);
+                case "PUT" -> actualizar(evento);
+                default -> respuesta(405, errorJson("Método no permitido"));
+            };
+        } catch (IllegalArgumentException excepcion) {
+            return respuesta(400, errorJson(excepcion.getMessage()));
+        } catch (DynamoCatalogo.NoDisponible excepcion) {
+            System.err.println("DynamoDB: " + excepcion.getCause().getClass().getSimpleName());
+            return respuesta(503, errorJson("DynamoDB no disponible"));
+        } catch (IOException excepcion) {
+            return respuesta(500, errorJson("No se pudo leer o guardar el archivo de productos"));
         }
     }
 
-    private static Map<String, Object> actualizarProducto(Map<String, Object> evento) {
-        String id = leerIdSolicitud(evento);
+    private static Map<String, Object> consultar(Map<String, Object> evento) throws IOException {
+        String id = obtenerId(evento);
+        if (usaDynamoDB()) {
+            if (id == null && !esRutaDeProducto(evento)) {
+                var productos = DynamoCatalogo.listar().stream().map(CatalogoHandler::productoDynamo).toList();
+                return respuesta(200, "[" + String.join(",", productos) + "]");
+            }
+            var item = DynamoCatalogo.consultar(validarId(id));
+            return item == null ? respuesta(404, errorJson("Producto no encontrado")) : respuesta(200, productoDynamo(item));
+        }
+        if (id == null && !esRutaDeProducto(evento)) {
+            var catalogo = new LinkedHashMap<String, String>();
+            PRODUCTOS.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .forEach(producto -> catalogo.put(producto.getKey(), producto.getValue()));
+            leerProductos().forEach(catalogo::putIfAbsent);
+            return respuesta(200, "[" + String.join(",", catalogo.values()) + "]");
+        }
+
+        id = validarId(id);
+        String producto = PRODUCTOS.get(id);
+        if (producto == null) {
+            producto = leerProductos().get(id);
+        }
+        return producto == null
+            ? respuesta(404, errorJson("Producto no encontrado"))
+            : respuesta(200, producto);
+    }
+
+    private static Map<String, Object> crear(Map<String, Object> evento) throws IOException {
+        var campos = leerCuerpo(evento);
+        String id = validarId(valorId(campos));
+        Producto nuevo = construirProducto(id, campos);
+        if (usaDynamoDB()) {
+            return DynamoCatalogo.guardar(id, nuevo.nombre(), nuevo.precio(), true)
+                ? respuesta(201, nuevo.aJson()) : respuesta(409, errorJson("Ya existe un producto con ese ID"));
+        }
+        var guardados = leerProductos();
+        if (PRODUCTOS.containsKey(id) || guardados.containsKey(id)) {
+            return respuesta(409, errorJson("Ya existe un producto con ese ID"));
+        }
+
+        guardados.put(id, nuevo.aJson());
+        guardarProductos(guardados);
+        return respuesta(201, nuevo.aJson());
+    }
+
+    private static Map<String, Object> actualizar(Map<String, Object> evento) throws IOException {
+        String id = validarId(obtenerId(evento));
+        var campos = leerCuerpo(evento);
+        if (campos.containsKey("id")) {
+            throw new IllegalArgumentException("Envía el ID en la URL y solo nombre y precio en el cuerpo");
+        }
+        Producto actualizado = construirProducto(id, campos);
+        if (usaDynamoDB()) {
+            return DynamoCatalogo.guardar(id, actualizado.nombre(), actualizado.precio(), false)
+                ? respuesta(200, actualizado.aJson()) : respuesta(404, errorJson("Producto no encontrado"));
+        }
+        var guardados = leerProductos();
+        if (PRODUCTOS.containsKey(id) || !guardados.containsKey(id)) {
+            return respuesta(404, errorJson("Producto no encontrado en el TXT"));
+        }
+
+        guardados.put(id, actualizado.aJson());
+        guardarProductos(guardados);
+        return respuesta(200, actualizado.aJson());
+    }
+
+    private static boolean usaDynamoDB() {
+        return TABLA_DYNAMODB != null && !TABLA_DYNAMODB.isBlank();
+    }
+
+    private static String productoDynamo(DynamoCatalogo.Producto item) {
+        return new Producto(validarId(item.id()), item.nombre(), item.precio()).aJson();
+    }
+
+    private static String obtenerId(Map<String, Object> evento) {
+        if (evento != null && evento.get("pathParameters") instanceof Map<?, ?> ruta
+                && ruta.get("id") instanceof String id) {
+            return id;
+        }
+        if (evento != null && evento.get("queryStringParameters") instanceof Map<?, ?> consulta
+                && consulta.get("id") instanceof String id) {
+            return id;
+        }
+        return null;
+    }
+
+    private static boolean esRutaDeProducto(Map<String, Object> evento) {
+        return evento != null && evento.get("routeKey") instanceof String ruta
+            && ruta.endsWith("/{id}");
+    }
+
+    private static String validarId(String id) {
         if (id == null || !id.matches("[0-9]{1,10}")) {
-            return respuesta(400, """
-                {"error":"El ID debe contener de 1 a 10 dígitos"}
-                """.strip());
+            throw new IllegalArgumentException("El ID debe contener de 1 a 10 dígitos");
+        }
+        return Long.toString(Long.parseLong(id));
+    }
+
+    private static Producto construirProducto(String id, Map<String, String> campos) {
+        String nombre = valorTexto(campos.get("nombre"));
+        if (nombre == null || nombre.isBlank()) {
+            throw new IllegalArgumentException("El nombre no puede estar vacío");
         }
 
-        String cuerpo = leerCuerpo(evento);
-        if (cuerpo == null) {
-            return respuesta(400, """
-                {"error":"El cuerpo debe incluir nombre y precio"}
-                """.strip());
+        String valor = campos.get("precio");
+        if (valor == null || !valor.matches(NUMERO_JSON)) {
+            throw new IllegalArgumentException("El precio debe ser un número mayor o igual a cero");
         }
-        String nombre = leerCampoString(cuerpo, "nombre");
-        String precio = leerCampoNumero(cuerpo, "precio");
-        if (nombre == null || nombre.isBlank() || contieneControl(nombre)
-            || precio == null || !esPrecioValido(precio)) {
-            return respuesta(400, """
-                {"error":"Se requiere un nombre válido y un precio mayor que cero"}
-                """.strip());
+        BigDecimal precio = new BigDecimal(valor);
+        if (precio.signum() < 0) {
+            throw new IllegalArgumentException("El precio debe ser un número mayor o igual a cero");
+        }
+        return new Producto(id, nombre, precio.toString());
+    }
+
+    private static Map<String, String> leerCuerpo(Map<String, Object> evento) {
+        if (evento != null && evento.get("body") instanceof String cuerpo) {
+            return leerObjetoJson(cuerpo);
+        }
+        throw new IllegalArgumentException("Envía el producto como JSON raw en el body");
+    }
+
+    // El producto es un objeto plano con valores escalares.
+    private static Map<String, String> leerObjetoJson(String json) {
+        String objeto = json.trim();
+        if (!objeto.startsWith("{") || !objeto.endsWith("}")) {
+            throw new IllegalArgumentException("El cuerpo debe ser un objeto JSON");
         }
 
-        try {
-            if (buscarProducto(id) == null) {
-                return respuesta(404, """
-                    {"error":"Producto no encontrado"}
-                    """.strip());
+        String interior = objeto.substring(1, objeto.length() - 1).trim();
+        var campos = new LinkedHashMap<String, String>();
+        if (interior.isEmpty()) {
+            return campos;
+        }
+
+        Matcher campo = CAMPO_JSON.matcher(interior);
+        int inicio = 0;
+        while (campo.region(inicio, interior.length()).lookingAt()) {
+            String clave = valorTexto(campo.group("clave"));
+            if (campos.putIfAbsent(clave, campo.group("valor")) != null) {
+                throw new IllegalArgumentException("El JSON contiene un campo repetido: " + clave);
             }
-            actualizarProductoGuardado(id, nombre, precio);
-            return respuesta(200, crearJsonProducto(id, nombre, precio));
-        } catch (IOException e) {
-            return respuesta(500, """
-                {"error":"No se pudo actualizar el producto"}
-                """.strip());
-        }
-    }
-
-    private static Map<String, Object> agregarProducto(Map<String, Object> evento) {
-        String cuerpo = leerCuerpo(evento);
-        if (cuerpo == null) {
-            return respuesta(400, """
-                {"error":"El cuerpo debe incluir id, nombre y precio"}
-                """.strip());
-        }
-
-        String id = leerCampoNumero(cuerpo, "id");
-        if (id == null) {
-            id = leerCampoString(cuerpo, "id");
-        }
-        String nombre = leerCampoString(cuerpo, "nombre");
-        String precio = leerCampoNumero(cuerpo, "precio");
-        if (id == null || !id.matches("[0-9]{1,10}")
-            || nombre == null || nombre.isBlank() || contieneControl(nombre)
-            || precio == null || !esPrecioValido(precio)) {
-            return respuesta(400, """
-                {"error":"Se requiere un id de 1 a 10 dígitos, un nombre válido y un precio mayor que cero"}
-                """.strip());
-        }
-
-        try {
-            if (buscarProducto(id) != null) {
-                return respuesta(409, """
-                    {"error":"Ya existe un producto con ese ID"}
-                    """.strip());
+            int fin = campo.end();
+            if (fin == interior.length()) {
+                return campos;
             }
-
-            guardarProducto(id, nombre, precio);
-            return respuesta(201, crearJsonProducto(id, nombre, precio));
-        } catch (IOException e) {
-            return respuesta(500, """
-                {"error":"No se pudo guardar el producto"}
-                """.strip());
-        }
-    }
-
-    private static void actualizarProductoGuardado(String id, String nombre, String precio)
-        throws IOException {
-        List<String> lineas = Files.exists(ARCHIVO_PRODUCTOS)
-            ? new ArrayList<>(Files.readAllLines(ARCHIVO_PRODUCTOS, StandardCharsets.UTF_8))
-            : new ArrayList<>();
-        String registro = id + "\t" + precio + "\t" + nombre;
-        boolean encontrado = false;
-
-        for (int i = 0; i < lineas.size(); i++) {
-            String[] campos = lineas.get(i).split("\t", -1);
-            if (campos.length != 3) {
-                throw new IOException("Registro de producto inválido");
+            if (interior.charAt(fin) != ',') {
+                break;
             }
-            if (id.equals(campos[0])) {
-                if (encontrado) {
-                    lineas.remove(i--);
-                } else {
-                    lineas.set(i, registro);
-                    encontrado = true;
-                }
-            }
+            inicio = fin + 1;
         }
-
-        if (!encontrado) {
-            lineas.add(registro);
-        }
-        Path directorio = ARCHIVO_PRODUCTOS.getParent();
-        if (directorio != null) {
-            Files.createDirectories(directorio);
-        }
-        String contenido = lineas.isEmpty()
-            ? ""
-            : String.join(System.lineSeparator(), lineas) + System.lineSeparator();
-        Files.writeString(
-            ARCHIVO_PRODUCTOS,
-            contenido,
-            StandardCharsets.UTF_8,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE
-        );
+        throw new IllegalArgumentException("El cuerpo contiene un JSON inválido");
     }
 
-    private static void guardarProducto(String id, String nombre, String precio) throws IOException {
-        String registro = id + "\t" + precio + "\t" + nombre + System.lineSeparator();
-        Path directorio = ARCHIVO_PRODUCTOS.getParent();
-        if (directorio != null) {
-            Files.createDirectories(directorio);
-        }
-        Files.writeString(
-            ARCHIVO_PRODUCTOS,
-            registro,
-            StandardCharsets.UTF_8,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.APPEND
-        );
+    private static String valorTexto(String valor) {
+        return valor != null && valor.startsWith("\"")
+            ? decodificarJson(valor.substring(1, valor.length() - 1))
+            : null;
     }
 
-    private static String buscarProducto(String id) throws IOException {
-        return cargarProductos().get(id);
+    private static String valorId(Map<String, String> campos) {
+        String valor = campos.get("id");
+        return valor != null && valor.startsWith("\"") ? valorTexto(valor) : valor;
     }
 
-    private static Map<String, String> cargarProductos() throws IOException {
-        Map<String, String> productos = new LinkedHashMap<>();
-        PRODUCTOS.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey())
-            .forEach(entry -> productos.put(entry.getKey(), entry.getValue()));
-        if (!Files.exists(ARCHIVO_PRODUCTOS)) {
+    private static Map<String, String> leerProductos() throws IOException {
+        Path archivo = archivoProductos();
+        var productos = new LinkedHashMap<String, String>();
+        if (Files.notExists(archivo)) {
             return productos;
         }
-
-        for (String linea : Files.readAllLines(ARCHIVO_PRODUCTOS, StandardCharsets.UTF_8)) {
-            String[] campos = linea.split("\t", -1);
-            if (campos.length != 3) {
-                throw new IOException("Registro de producto inválido");
+        for (String linea : Files.readAllLines(archivo, StandardCharsets.UTF_8)) {
+            if (!linea.isBlank()) {
+                try {
+                    var campos = leerObjetoJson(linea);
+                    productos.put(validarId(valorId(campos)), linea.strip());
+                } catch (IllegalArgumentException excepcion) {
+                    throw new IOException("Registro inválido en el TXT", excepcion);
+                }
             }
-            productos.put(campos[0], crearJsonProducto(campos[0], campos[2], campos[1]));
         }
         return productos;
     }
 
-    private static String leerMetodo(Map<String, Object> evento) {
+    private static void guardarProductos(Map<String, String> productos) throws IOException {
+        Path archivo = archivoProductos().toAbsolutePath();
+        Path carpeta = Files.createDirectories(archivo.getParent());
+        Path temporal = Files.createTempFile(carpeta, "productos-", ".tmp");
+        try {
+            Files.write(temporal, productos.values(), StandardCharsets.UTF_8);
+            Files.move(temporal, archivo, StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temporal);
+        }
+    }
+
+    private static String obtenerMetodo(Map<String, Object> evento) {
         if (evento == null) {
             return "GET";
         }
-        Object contexto = evento.get("requestContext");
-        if (contexto instanceof Map<?, ?> datosHttp
-            && datosHttp.get("http") instanceof Map<?, ?> http
-            && http.get("method") instanceof String metodo) {
-            return metodo.toUpperCase(Locale.ROOT);
+        if (evento.get("httpMethod") instanceof String metodoRest) {
+            return metodoRest.toUpperCase(Locale.ROOT);
         }
-        Object metodo = evento.get("httpMethod");
-        if (!(metodo instanceof String)) {
-            metodo = evento.get("method");
+        if (evento.get("requestContext") instanceof Map<?, ?> contexto
+                && contexto.get("http") instanceof Map<?, ?> http
+                && http.get("method") instanceof String metodoHttp) {
+            return metodoHttp.toUpperCase(Locale.ROOT);
         }
-        return metodo instanceof String valor ? valor.toUpperCase(Locale.ROOT) : "GET";
-    }
-
-    private static String leerCuerpo(Map<String, Object> evento) {
-        if (evento == null || !(evento.get("body") instanceof String cuerpo)) {
-            return null;
-        }
-        if (Boolean.TRUE.equals(evento.get("isBase64Encoded"))) {
-            try {
-                return new String(Base64.getDecoder().decode(cuerpo), StandardCharsets.UTF_8);
-            } catch (IllegalArgumentException e) {
-                return null;
+        if (evento.get("routeKey") instanceof String routeKey) {
+            String[] partes = routeKey.split("\\s+", 2);
+            if (partes.length == 2) {
+                return partes[0].toUpperCase(Locale.ROOT);
             }
         }
-        return cuerpo;
+        return "GET";
     }
 
-    private static String leerCampoString(String json, String nombre) {
-        Pattern patron = Pattern.compile(
-            "\"" + Pattern.quote(nombre) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\""
-        );
-        Matcher matcher = patron.matcher(json);
-        return matcher.find() ? desescaparJson(matcher.group(1)) : null;
-    }
-
-    private static String leerCampoNumero(String json, String nombre) {
-        Pattern patron = Pattern.compile(
-            "\"" + Pattern.quote(nombre)
-                + "\"\\s*:\\s*(-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
-        );
-        Matcher matcher = patron.matcher(json);
-        return matcher.find() ? matcher.group(1) : null;
-    }
-
-    private static String desescaparJson(String valor) {
-        StringBuilder resultado = new StringBuilder();
-        for (int i = 0; i < valor.length(); i++) {
-            char caracter = valor.charAt(i);
-            if (caracter != '\\') {
-                resultado.append(caracter);
-                continue;
-            }
-            if (++i >= valor.length()) {
-                return null;
-            }
-            char escape = valor.charAt(i);
-            switch (escape) {
-                case '"', '\\', '/' -> resultado.append(escape);
-                case 'b' -> resultado.append('\b');
-                case 'f' -> resultado.append('\f');
-                case 'n' -> resultado.append('\n');
-                case 'r' -> resultado.append('\r');
-                case 't' -> resultado.append('\t');
-                case 'u' -> {
-                    if (i + 4 >= valor.length()) {
-                        return null;
-                    }
-                    try {
-                        resultado.append((char) Integer.parseInt(valor.substring(i + 1, i + 5), 16));
-                    } catch (NumberFormatException e) {
-                        return null;
-                    }
-                    i += 4;
-                }
-                default -> {
-                    return null;
-                }
-            }
-        }
-        return resultado.toString();
-    }
-
-    private static boolean esPrecioValido(String precio) {
-        try {
-            return new BigDecimal(precio).compareTo(BigDecimal.ZERO) > 0;
-        } catch (NumberFormatException e) {
-            return false;
-        }
-    }
-
-    private static boolean contieneControl(String texto) {
-        return texto.chars().anyMatch(Character::isISOControl);
-    }
-
-    private static String crearJsonProducto(String id, String nombre, String precio) {
-        return "{\"id\":" + id + ",\"nombre\":\"" + escaparJson(nombre)
-            + "\",\"precio\":" + precio + "}";
-    }
-
-    private static String escaparJson(String texto) {
-        StringBuilder resultado = new StringBuilder();
-        for (char caracter : texto.toCharArray()) {
-            switch (caracter) {
-                case '"' -> resultado.append("\\\"");
-                case '\\' -> resultado.append("\\\\");
-                default -> resultado.append(caracter);
-            }
-        }
-        return resultado.toString();
-    }
-
-    private static Path obtenerArchivoProductos() {
-        String configurado = System.getenv("CATALOGO_PRODUCTOS_FILE");
-        if (configurado != null && !configurado.isBlank()) {
-            return Path.of(configurado);
+    private static Path archivoProductos() {
+        String rutaConfigurada = System.getenv("PRODUCTOS_FILE_PATH");
+        if (rutaConfigurada != null && !rutaConfigurada.isBlank()) {
+            return Path.of(rutaConfigurada);
         }
         if (System.getenv("AWS_LAMBDA_FUNCTION_NAME") != null) {
             return Path.of(System.getProperty("java.io.tmpdir"), "productos.txt");
@@ -365,18 +315,64 @@ public final class CatalogoHandler {
         return Path.of("productos.txt");
     }
 
-    private static String leerId(Map<String, Object> evento, String nombreParametros) {
-        if (evento == null || !(evento.get(nombreParametros) instanceof Map<?, ?> parametros)) {
-            return null;
-        }
+    private static String decodificarJson(String valor) {
+        StringBuilder resultado = new StringBuilder(valor.length());
+        for (int indice = 0; indice < valor.length(); indice++) {
+            char caracter = valor.charAt(indice);
+            if (caracter != '\\' || indice + 1 >= valor.length()) {
+                resultado.append(caracter);
+                continue;
+            }
 
-        Object valor = parametros.get("id");
-        return valor instanceof String id ? id : null;
+            char escapado = valor.charAt(++indice);
+            switch (escapado) {
+                case '"', '\\', '/' -> resultado.append(escapado);
+                case 'b' -> resultado.append('\b');
+                case 'f' -> resultado.append('\f');
+                case 'n' -> resultado.append('\n');
+                case 'r' -> resultado.append('\r');
+                case 't' -> resultado.append('\t');
+                case 'u' -> {
+                    if (indice + 4 >= valor.length()) {
+                        throw new IllegalArgumentException("Secuencia Unicode inválida en el JSON");
+                    }
+                    String hexadecimal = valor.substring(indice + 1, indice + 5);
+                    resultado.append((char) Integer.parseInt(hexadecimal, 16));
+                    indice += 4;
+                }
+                default -> throw new IllegalArgumentException(
+                    "El cuerpo contiene una secuencia JSON inválida"
+                );
+            }
+        }
+        return resultado.toString();
     }
 
-    private static String leerIdSolicitud(Map<String, Object> evento) {
-        String id = leerId(evento, "pathParameters");
-        return id != null ? id : leerId(evento, "queryStringParameters");
+    private static String escaparJson(String valor) {
+        StringBuilder resultado = new StringBuilder(valor.length() + 2);
+        for (char caracter : valor.toCharArray()) {
+            switch (caracter) {
+                case '"' -> resultado.append("\\\"");
+                case '\\' -> resultado.append("\\\\");
+                case '\b' -> resultado.append("\\b");
+                case '\f' -> resultado.append("\\f");
+                case '\n' -> resultado.append("\\n");
+                case '\r' -> resultado.append("\\r");
+                case '\t' -> resultado.append("\\t");
+                default -> {
+                    if (caracter < 0x20) {
+                        resultado.append(String.format("\\u%04x", (int) caracter));
+                    } else {
+                        resultado.append(caracter);
+                    }
+                }
+            }
+        }
+        return resultado.toString();
+    }
+
+    private static String errorJson(String mensaje) {
+        return "{\"error\":\"" + escaparJson(mensaje) + "\"}";
     }
 
     private static Map<String, Object> respuesta(int estado, String cuerpo) {
@@ -387,5 +383,12 @@ public final class CatalogoHandler {
             "isBase64Encoded", false,
             "body", cuerpo
         );
+    }
+
+    private record Producto(String id, String nombre, String precio) {
+        private String aJson() {
+            return "{\"id\":" + id + ",\"nombre\":\"" + escaparJson(nombre)
+                + "\",\"precio\":" + precio + "}";
+        }
     }
 }
